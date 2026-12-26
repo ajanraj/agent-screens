@@ -1,0 +1,17 @@
+# Gives each coding-agent session a private X screen. See ~/.local/bin/agent-screens.
+[Unit]
+Description=Private screens for coding agents
+
+[Service]
+ExecStart=%h/.local/bin/agent-screens daemon
+# Screens run in their own slices, so stop those too, also after a crash.
+ExecStopPost=systemctl --user stop agentscreen-*.slice
+RuntimeDirectory=agent-screens
+RuntimeDirectoryMode=0700
+# The next start reads which screens were open, and stops the apps they left.
+RuntimeDirectoryPreserve=restart
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

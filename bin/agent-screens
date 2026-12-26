@@ -1,0 +1,754 @@
+#!/usr/bin/python3
+"""agent-screens: a private X screen for each coding-agent session, next to your desktop.
+
+Every Claude Code or Codex session that uses the `desktop` MCP tools gets its own
+invisible 1440x900 screen with its own pointer, keyboard and windows, so agents do not
+disturb each other or the real desktop, and still work while that is locked.
+
+The daemon (agent-screens.service) listens on a socket in $XDG_RUNTIME_DIR. The MCP
+server of a session opens one connection on its first desktop tool call and gets a
+screen, which lives as long as that connection. When the session ends or crashes, the
+daemon stops the screen's slice, and with it everything started there.
+
+The daemon writes the screen's DISPLAY to by-key/<session id>. The shell hook of the agent
+(~/.local/share/agent-screens/shell.sh) reads it, so apps that the agent starts from its own
+shell open on its screen too. Those run outside the slice: the daemon stops them when the
+session ends, but the memory limit does not cover them.
+
+  agent-screens list      live screens: number, DISPLAY, VNC port, session
+  agent-screens view N    watch screen N in a window (view only; Ctrl+Alt+M opens the menu)
+  agent-screens hold      create a screen and keep it until Enter (for testing)
+  agent-screens daemon    run the daemon (the user service does this)
+  agent-screens mcp       run the MCP server on stdio (Claude Code and Codex do this)
+
+Screens separate windows and input, not permissions: apps run as this user, outside any
+sandbox of the agent that launched them.
+
+Settings are in ~/.config/agent-screens/config.json; see SETUP.md.
+
+Adapted from t3os-space and desktop_mcp.py in https://github.com/pingdotgg/t3os. MIT, see LICENSE.
+"""
+
+import base64
+import contextlib
+import ctypes
+import ctypes.util
+import glob
+import inspect
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+RUNTIME = f"/run/user/{os.getuid()}/agent-screens"  # MCP servers may not get XDG_RUNTIME_DIR
+SOCK = f"{RUNTIME}/ctl.sock"
+PROFILES = os.path.expanduser("~/.cache/agent-screens")
+BUS_CONFIG = os.path.expanduser("~/.local/share/agent-screens/bus.conf")
+SETTINGS = os.path.expanduser("~/.config/agent-screens/config.json")
+CONFIG = os.path.expanduser("~/.config/agent-screens")
+PASSWORD, XVNC_PASSWORD = f"{CONFIG}/vnc-password", f"{CONFIG}/vncpasswd"
+AGENTS = {"claude", "codex"}  # never stopped by a sweep
+MAX = 40
+WIDTH, HEIGHT = 1440, 900
+# For each screen with its apps, so a runaway browser is killed there and does not slow the whole PC.
+LIMITS = ("MemoryMax=6G", "MemorySwapMax=1G")
+PROGRAMS = ("Xvnc", "vncpasswd", "openbox", "xdotool", "xprop", "import", "dbus-daemon")
+
+# The user manager can have the environment of the real desktop. Without this, apps would open on the real desktop.
+# Keep both in step with ~/.local/share/agent-screens/shell.sh.
+DROP_ENV = "WAYLAND_DISPLAY WAYLAND_SOCKET NIRI_SOCKET XAUTHORITY"
+X11_ENV = {"XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "openbox", "GDK_BACKEND": "x11",
+           "QT_QPA_PLATFORM": "xcb", "SDL_VIDEODRIVER": "x11", "MOZ_ENABLE_WAYLAND": "0",
+           "ELECTRON_OZONE_PLATFORM_HINT": "x11"}
+
+
+def settings() -> dict:
+    """What the user chose at setup: browser (a command or path) and tailscale (true or false)."""
+    try:
+        with open(SETTINGS) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        raise RuntimeError(f"{SETTINGS} is missing; see SETUP.md in the agent-screens repo.") from None
+
+
+def display(n: int) -> str:
+    return f":{100 + n}"
+
+
+def x_socket(n: int) -> str:
+    return f"/tmp/.X11-unix/X{100 + n}"
+
+
+def port(n: int) -> int:
+    return 5910 + n
+
+
+def bus_socket(n: int) -> str:
+    return f"{RUNTIME}/{n}.bus"
+
+
+def key_file(key: str) -> str:
+    return f"{RUNTIME}/by-key/{key}"
+
+
+def slice_name(n: int) -> str:
+    return f"agentscreen-{n}.slice"
+
+
+# ------------------------------------------------------------------ daemon
+
+share_lock = threading.Lock()
+
+
+def start_in_screen(n: int, *argv: str, cwd: str | None = None, unit: str | None = None) -> None:
+    """Starts argv on screen n, inside its slice. Raises if the program cannot start."""
+    env = {**X11_ENV, "DISPLAY": display(n), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_socket(n)}"}
+    # By default systemd replaces ${VAR} in argv before the program sees it.
+    done = subprocess.run(
+        ["systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no", "--service-type=exec",
+         f"--slice={slice_name(n)}", "-p", f"UnsetEnvironment={DROP_ENV}", "-p", "TimeoutStopSec=5",
+         *(f"--setenv={key}={value}" for key, value in env.items()),
+         *([f"--working-directory={cwd}"] if cwd else []), *([f"--unit={unit}"] if unit else []),
+         "--", *argv], capture_output=True, text=True)
+    if done.returncode:
+        raise RuntimeError(f"cannot start {argv[0]}: {done.stderr.strip()}")
+
+
+def wait_for(path: str, what: str) -> None:
+    """Waits until a server accepts connections on the socket at path."""
+    for _ in range(100):
+        with socket.socket(socket.AF_UNIX) as probe, contextlib.suppress(OSError):
+            probe.connect(path)
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"{what} did not start; see `journalctl --user -n 50`")
+
+
+def set_password() -> None:
+    """Makes the VNC password on first use: plain for people and watch(), and hidden for Xvnc."""
+    os.makedirs(CONFIG, mode=0o700, exist_ok=True)
+    os.umask(0o077)
+    if not os.path.exists(PASSWORD):
+        with open(PASSWORD, "w") as f:
+            f.write("".join(secrets.choice("abcdefghijkmnopqrstuvwxyz23456789") for _ in range(8)))
+    with open(PASSWORD, "rb") as plain, open(XVNC_PASSWORD, "wb") as hidden:
+        subprocess.run(["vncpasswd", "-f"], stdin=plain, stdout=hidden, check=True)
+
+
+def share(n: int, on: bool) -> None:
+    """Shares screen n's VNC port on the tailnet, or stops that. Without Tailscale, the screen
+    still works and can be watched on this PC."""
+    target = [f"tcp://localhost:{port(n)}"] if on else ["off"]
+    with share_lock:  # Tailscale rejects changes that overlap
+        done = subprocess.run(["tailscale", "serve", *(["--bg"] if on else []), f"--tcp={port(n)}", *target],
+                              capture_output=True, text=True)
+    if on and done.returncode:
+        print(f"screen {n} is not on the tailnet: {done.stderr.strip()}", file=sys.stderr, flush=True)
+
+
+def unshare_old() -> None:
+    """Stops sharing the ports of screens from a daemon that crashed, and no others."""
+    done = subprocess.run(["tailscale", "serve", "status", "--json"], capture_output=True, text=True)
+    shared = (json.loads(done.stdout or "{}").get("TCP") or {}) if done.returncode == 0 else {}
+    for n in range(1, MAX + 1):
+        if shared.get(str(port(n)), {}).get("TCPForward") == f"localhost:{port(n)}":
+            share(n, False)
+
+
+def des(key: bytes, data: bytes, encrypt: bool) -> bytes:
+    """DES as VNC passwords use it, with the bits of each key byte reversed. OpenSSL has
+    plain DES only in its legacy provider. Triple DES with one key is the same."""
+    crypto = ctypes.CDLL(ctypes.util.find_library("crypto"))
+    crypto.EVP_CIPHER_CTX_new.restype = crypto.EVP_des_ede3_ecb.restype = ctypes.c_void_p
+    context = ctypes.c_void_p(crypto.EVP_CIPHER_CTX_new())
+    cipher = ctypes.c_void_p(crypto.EVP_des_ede3_ecb())
+    key = bytes(int(f"{byte:08b}"[::-1], 2) for byte in key) * 3
+    out, size = ctypes.create_string_buffer(len(data) + 8), ctypes.c_int()
+    try:
+        if not (crypto.EVP_CipherInit_ex(context, cipher, None, key, None, int(encrypt))
+                and crypto.EVP_CIPHER_CTX_set_padding(context, 0)
+                and crypto.EVP_CipherUpdate(context, out, ctypes.byref(size), data, len(data))):
+            raise ValueError("OpenSSL cannot do DES")
+    finally:
+        crypto.EVP_CIPHER_CTX_free(context)
+    return out.raw[:size.value]
+
+
+def watch(n: int) -> None:
+    """Stays connected to a screen until its X server stops, and never asks for a picture.
+    With no viewer, Xvnc runs its frame clock at 1 FPS, so an app that waits for each
+    frame looks frozen (TigerVNC, VNCServerST::handleTimeout)."""
+    with open(PASSWORD, "rb") as f:
+        password = f.read()
+    for _ in range(100):  # Xvnc opens this port shortly after its X socket
+        with contextlib.suppress(ConnectionRefusedError):
+            conn = socket.create_connection(("127.0.0.1", port(n)))
+            break
+        time.sleep(0.1)
+    else:
+        print(f"screen {n}: no VNC port, so it is slow with no viewer", file=sys.stderr, flush=True)
+        return
+    with conn, conn.makefile("rb") as server:
+        server.read(12)
+        conn.sendall(b"RFB 003.008\n")
+        server.read(server.read(1)[0])  # the security types; only VncAuth (2) is on
+        conn.sendall(b"\x02")
+        conn.sendall(des(password, server.read(16), encrypt=True))
+        if server.read(4) != bytes(4):
+            print(f"screen {n}: wrong VNC password, so it is slow with no viewer", file=sys.stderr, flush=True)
+            return
+        conn.sendall(b"\x01")  # share the screen with other viewers
+        with contextlib.suppress(ConnectionError):
+            while server.read1(65536):
+                pass
+
+
+def stat(pid: int) -> tuple[int, str]:
+    """pid's parent and start time."""
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return int(fields[1]), fields[19]
+
+
+def on_display(n: int, key: str = "") -> dict[int, str]:
+    """This user's processes outside space n's slice that were started with
+    DISPLAY set to its display: pid -> start time. Agents start apps from
+    their own shell with DISPLAY=:10N, so the slice does not hold them.
+
+    With the session's key, it also returns their parents that the same
+    session started, up to its agent: a shell loop that keeps restarting an
+    app has the key but not the DISPLAY, because shell.sh exports it
+    after the loop's shell starts."""
+    want = {f"DISPLAY={display(n)}".encode(), f"DISPLAY={display(n)}.0".encode()}
+    mark = {f"CLAUDE_CODE_SESSION_ID={key}".encode(), f"CODEX_THREAD_ID={key}".encode()} if key else set()
+    envs: dict[int, set[bytes]] = {}
+    for pid in map(int, filter(str.isdigit, os.listdir("/proc"))):
+        try:
+            if pid != os.getpid() and os.stat(f"/proc/{pid}").st_uid == os.getuid():
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    envs[pid] = set(f.read().split(b"\0"))
+        except OSError:  # gone, or not readable
+            continue
+    found = {}
+    for pid, env in envs.items():
+        if want.isdisjoint(env):
+            continue
+        try:
+            # The space's own X server, window manager, and `launch` apps stop with its slice.
+            with open(f"/proc/{pid}/cgroup") as f:
+                if f"/agentscreen-{n}.slice/" in f.read():
+                    continue
+            parent, found[pid] = stat(pid)
+            while mark and not mark.isdisjoint(envs.get(parent, ())):
+                with open(f"/proc/{parent}/comm") as f:
+                    if f.read().strip() in AGENTS:
+                        break
+                grand, found[parent] = stat(parent)
+                parent = grand
+        except OSError:
+            continue
+    return found
+
+
+def signal_if_same(pid: int, started: str, sig: int) -> None:
+    """Signals pid only if it is still the process that started at `started`.
+    The pidfd pins the process, so a reused PID never gets the signal."""
+    try:
+        fd = os.pidfd_open(pid)
+    except OSError:
+        return
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            if f.read().rsplit(")", 1)[1].split()[19] == started:
+                signal.pidfd_send_signal(fd, sig)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def sweep(n: int, key: str = "") -> None:
+    """Stops shell-started apps on space n before its X server goes, so they
+    do not restart forever or reach the next agent's screen with this number.
+    Scans for 3 s, sending SIGTERM to each match (also ones that appear during
+    the wait), then sends SIGKILL to what is left, twice. Without the
+    session's key, a shell loop started after `export DISPLAY=:10N` is not
+    found; its children still are."""
+    deadline = time.monotonic() + 3
+    seen: dict[int, str] = {}
+    while procs := on_display(n, key):
+        new = {p: t for p, t in procs.items() if seen.get(p) != t}
+        if new:
+            print(f"space {n}: stopping {sorted(new)}", file=sys.stderr, flush=True)
+            for pid, started in new.items():
+                signal_if_same(pid, started, signal.SIGTERM)
+            seen.update(new)
+        if time.monotonic() > deadline:
+            for _ in range(2):
+                for pid, started in on_display(n, key).items():
+                    signal_if_same(pid, started, signal.SIGKILL)
+                time.sleep(0.1)
+            return
+        time.sleep(0.1)
+
+
+class Screens:
+    def __init__(self) -> None:
+        self.live: dict[int, str] = {}  # n -> label
+        self.keys: dict[int, str] = {}  # n -> agent session id
+        self.shared: set[int] = set()  # on the tailnet
+        self.lock = threading.Lock()
+
+    def create(self, label: str, key: str = "") -> int:
+        settings()  # fail before anything starts
+        missing = [program for program in PROGRAMS if not shutil.which(program)]
+        if missing:
+            raise RuntimeError(f"programs missing: {', '.join(missing)}. SETUP.md in the agent-screens "
+                               "repo says which packages have them.")
+        with self.lock:
+            n = next((n for n in range(1, MAX + 1) if n not in self.live and not os.path.exists(x_socket(n))), None)
+            if n is None:
+                raise RuntimeError(f"all {MAX} screens are in use; end another agent session first")
+            self.live[n] = label
+        try:
+            self.start(n)
+            if re.fullmatch(r"[A-Za-z0-9-]{1,64}", key):  # it becomes a file name
+                os.makedirs(os.path.dirname(key_file(key)), exist_ok=True)
+                with open(key_file(key), "w") as f:
+                    f.write(display(n) + "\n")
+                self.keys[n] = key
+        except Exception:
+            self.destroy(n)  # stops what did start, and frees the number
+            raise
+        return n
+
+    def start(self, n: int) -> None:
+        gpu = [d for d in sorted(glob.glob("/dev/dri/renderD*")) if os.access(d, os.R_OK | os.W_OK)][:1]
+        if gpu and b"-rendernode" not in subprocess.run(["Xvnc", "-help"], capture_output=True).stderr:
+            gpu = []  # TigerVNC before 1.14 draws without the GPU
+        # The port is open on this PC only; share() also puts it on the tailnet.
+        # `-nolisten local` drops the abstract X socket, which host-network containers could reach.
+        start_in_screen(n, "Xvnc", display(n), "-geometry", f"{WIDTH}x{HEIGHT}", "-depth", "24",
+                        "-localhost", "-rfbport", str(port(n)), "-SecurityTypes", "VncAuth",
+                        "-PasswordFile", XVNC_PASSWORD, "-AlwaysShared", "-nolisten", "local",
+                        "-desktop", f"agent screen {n}", *(["-rendernode", gpu[0]] if gpu else []))
+        subprocess.run(["systemctl", "--user", "set-property", "--runtime", slice_name(n), *LIMITS], check=True)
+        wait_for(x_socket(n), "Xvnc")
+        threading.Thread(target=watch, args=(n,), daemon=True).start()
+        # Its own bus: single-instance apps would otherwise open their window in the copy on the real desktop.
+        start_in_screen(n, "dbus-daemon", f"--config-file={BUS_CONFIG}", "--nofork", "--nopidfile",
+                        f"--address=unix:path={bus_socket(n)}")
+        wait_for(bus_socket(n), "dbus-daemon")
+        start_in_screen(n, "openbox")
+        # Openbox starts with four desktops, where windows can get lost. It ignores this until it is up.
+        env = {**os.environ, "DISPLAY": display(n)}
+        for _ in range(50):
+            subprocess.run(["xdotool", "set_num_desktops", "1"], env=env, capture_output=True, timeout=10)
+            now = subprocess.run(["xdotool", "get_num_desktops"], env=env, capture_output=True, text=True, timeout=10)
+            if now.stdout.strip() == "1":
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("openbox did not start; see `journalctl --user -n 50`")
+        if settings()["tailscale"]:
+            self.shared.add(n)
+            share(n, True)
+
+    def destroy(self, n: int) -> None:
+        key = self.keys.pop(n, "")
+        if key and key not in self.keys.values():  # a newer screen of the session keeps it
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(key_file(key))
+        # Before the X server and before n is free, so a new screen never gets them.
+        sweep(n, key)
+        subprocess.run(["systemctl", "--user", "stop", slice_name(n)], capture_output=True)
+        if n in self.shared:
+            self.shared.remove(n)
+            share(n, False)
+        shutil.rmtree(f"{PROFILES}/{n}", ignore_errors=True)
+        for path in (x_socket(n), f"/tmp/.X{100 + n}-lock", bus_socket(n)):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+        with self.lock:
+            self.live.pop(n, None)
+
+
+SCREENS = Screens()
+
+
+class Session(socketserver.StreamRequestHandler):
+    """One connection per agent session. Its screen is destroyed with the connection."""
+
+    def handle(self) -> None:
+        n = None
+        try:
+            for line in self.rfile:
+                try:
+                    req = json.loads(line)
+                    if req["op"] == "create" and n is None:
+                        n = SCREENS.create(req["label"], req.get("key", ""))
+                        reply = {"n": n}
+                    elif req["op"] == "run" and n is not None:
+                        start_in_screen(n, *req["argv"], cwd=req["cwd"], unit=req["unit"])
+                        reply = {}
+                    elif req["op"] == "list":
+                        reply = {"screens": dict(sorted(SCREENS.live.items()))}
+                    else:
+                        reply = {"error": f"bad request {req['op']}"}
+                except Exception as e:  # report to the caller and keep the session
+                    reply = {"error": str(e)}
+                self.wfile.write((json.dumps(reply) + "\n").encode())
+        except ConnectionError:
+            pass  # the session was killed
+        finally:
+            if n is not None:
+                SCREENS.destroy(n)
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def daemon() -> None:
+    set_password()
+    # Screens of a daemon that crashed or restarted have no owners any more.
+    for path in glob.glob(key_file("*")):
+        with open(path) as f:
+            old = re.fullmatch(r":1(\d\d)", f.read().strip())
+        if old:
+            sweep(int(old[1]), os.path.basename(path))
+        os.remove(path)
+    if shutil.which("tailscale"):  # also after sharing was turned off
+        unshare_old()
+    shutil.rmtree(PROFILES, ignore_errors=True)  # browser profiles left by a crash
+    with contextlib.suppress(FileNotFoundError):
+        os.remove(SOCK)
+    with Server(SOCK, Session) as server:
+        server.serve_forever()
+
+
+# ------------------------------------------------------------------ client
+
+
+class Connection:
+    """A connection to the daemon. Closing it destroys the screen it created."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX)
+        try:
+            self.sock.connect(SOCK)
+        except OSError as e:
+            self.sock.close()
+            raise RuntimeError(f"agent-screens.service does not answer ({e}). "
+                               "Check `systemctl --user status agent-screens`.") from None
+        self.io = self.sock.makefile("rw")
+
+    def request(self, **msg: object) -> dict:
+        self.io.write(json.dumps(msg) + "\n")
+        self.io.flush()
+        line = self.io.readline()
+        if not line:
+            raise ConnectionError("agent-screens.service closed the connection")
+        reply = json.loads(line)
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        return reply
+
+    def open(self) -> bool:
+        """Whether the daemon still holds this connection, and so its screen."""
+        try:
+            return self.sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) != b""
+        except BlockingIOError:
+            return True  # open, nothing to read
+        except OSError:
+            return False
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.io.close()
+        self.sock.close()
+
+
+# ------------------------------------------------------------------ MCP tools
+
+INSTRUCTIONS = """You get a private screen for this session, separate from the user's real
+desktop. It starts at your first desktop tool call. Call screen_info and wait for its reply
+before you start a GUI app from your shell; launch and open_url need no such step. The
+screen and its apps stop when the session ends."""
+BUTTONS = {"left": "1", "middle": "2", "right": "3"}
+SCROLL = {"up": "4", "down": "5", "left": "6", "right": "7"}
+TOOLS: dict = {}
+
+lock = threading.Lock()  # tools run in parallel and share one screen
+session: dict = {}  # conn and n, once this session has a screen
+session_id = os.environ.get("CLAUDE_CODE_SESSION_ID", "")  # Codex sends its own with each call
+
+
+class Image:
+    """A PNG tool result."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+
+def screen() -> tuple[Connection, int]:
+    """This session's connection and screen number. Creates the screen on first use, and
+    again after its X server or the daemon stopped. Call with lock held."""
+    if session and not (session["conn"].open() and os.path.exists(x_socket(session["n"]))):
+        session["conn"].close()
+        session.clear()
+        raise RuntimeError("this session's screen stopped and its apps are gone. "
+                           "The next call makes a new, empty screen.")
+    if not session:
+        with open(f"/proc/{os.getppid()}/comm") as f:
+            label = f"{f.read().strip()} in {os.path.basename(os.getcwd())}"
+        conn = Connection()
+        try:
+            session.update(conn=conn, n=conn.request(op="create", label=label, key=session_id)["n"])
+        except Exception:
+            conn.close()
+            raise
+    return session["conn"], session["n"]
+
+
+def number() -> int:
+    with lock:
+        return screen()[1]
+
+
+def run(*args: str, timeout: float = 30) -> bytes:
+    """Runs a command on this session's screen and returns its stdout."""
+    out = subprocess.run(args, env={**os.environ, "DISPLAY": display(number())}, capture_output=True, timeout=timeout)
+    if out.returncode:
+        raise RuntimeError(out.stderr.decode(errors="replace").strip() or f"{args[0]} failed")
+    return out.stdout
+
+
+def start(*argv: str) -> str:
+    """Starts a GUI program on this session's screen, without waiting for it to finish."""
+    with lock:
+        conn, n = screen()
+        unit = f"agentscreen-{n}-{uuid.uuid4().hex[:8]}"
+        conn.request(op="run", argv=argv, cwd=os.getcwd(), unit=unit)
+    return f"started. Read its output with: journalctl --user -u {unit}"
+
+
+def tool(fn):
+    """Registers fn as an MCP tool. Its docstring is the description, and its typed
+    parameters are the input schema."""
+    types = {int: "integer", float: "number", str: "string"}
+    params = inspect.signature(fn).parameters.values()
+    TOOLS[fn.__name__] = (fn, {
+        "name": fn.__name__,
+        "description": inspect.cleandoc(fn.__doc__ or ""),
+        "inputSchema": {"type": "object",
+                        "properties": {p.name: {"type": types[p.annotation]} for p in params},
+                        "required": [p.name for p in params if p.default is inspect.Parameter.empty]},
+    })
+    return fn
+
+
+@tool
+def screen_info() -> str:
+    """Get this session's screen number and DISPLAY, and how the user can watch it. Call this
+    before you start a GUI app from your shell."""
+    n = number()
+    host = os.uname().nodename
+    remote = (f"opens vnc://{host}:{port(n)} on their tailnet" if settings()["tailscale"] else
+              f"runs `ssh -L {port(n)}:localhost:{port(n)} {host}` on another computer and opens vnc://localhost:{port(n)} there")
+    return (f"Private screen {n}, DISPLAY={display(n)}, {WIDTH}x{HEIGHT}. Your next shell command should "
+            f"have this DISPLAY; if `echo $DISPLAY` differs, start GUI apps with launch instead. "
+            f"To watch it, the user runs `agent-screens view {n}` on this PC, or {remote}. "
+            f"The password is in {PASSWORD} on this PC.")
+
+
+@tool
+def screenshot() -> Image:
+    """Take a screenshot of the full screen (1440x900). Other tools use the pixel
+    coordinates of this image. An all-black image means that no window is open."""
+    return Image(run("import", "-window", "root", "png:-"))
+
+
+@tool
+def click(x: int, y: int, button: str = "left", count: int = 1) -> str:
+    """Move the mouse to (x, y) and click. button: left, middle, or right. count: 2 gives
+    a double click."""
+    run("xdotool", "mousemove", str(x), str(y), "click", "--repeat", str(count), BUTTONS[button])
+    return "ok"
+
+
+@tool
+def move(x: int, y: int) -> str:
+    """Move the mouse to (x, y) with no click. Use this for hover menus."""
+    run("xdotool", "mousemove", str(x), str(y))
+    return "ok"
+
+
+@tool
+def drag(x1: int, y1: int, x2: int, y2: int) -> str:
+    """Drag with the left button from (x1, y1) to (x2, y2)."""
+    run("xdotool", "mousemove", str(x1), str(y1), "mousedown", "1",
+        "mousemove", str(x2), str(y2), "mouseup", "1")
+    return "ok"
+
+
+@tool
+def scroll(x: int, y: int, direction: str = "down", amount: int = 3) -> str:
+    """Scroll at (x, y). direction: up, down, left, or right. amount: number of wheel steps."""
+    run("xdotool", "mousemove", str(x), str(y), "click", "--repeat", str(amount), SCROLL[direction])
+    return "ok"
+
+
+@tool
+def type_text(text: str) -> str:
+    """Type text into the window that has focus."""
+    # It types about 80 characters per second. Leave room for a busy PC.
+    run("xdotool", "type", "--delay", "12", "--", text, timeout=30 + len(text) / 20)
+    return "ok"
+
+
+@tool
+def key(keys: str) -> str:
+    """Press keys, in xdotool syntax, such as "Return", "ctrl+l" or "alt+Tab". For keys in
+    order, use "ctrl+a BackSpace"."""
+    run("xdotool", "key", "--", *keys.split())
+    return "ok"
+
+
+@tool
+def windows() -> str:
+    """List the app windows on this screen, one per line: id and title. Includes minimized
+    windows; focus_window brings those back."""
+    root = run("xprop", "-root", "_NET_CLIENT_LIST").decode()
+    ids = [i.strip(" ,\n") for i in root.partition("#")[2].split(",") if i.strip()]
+    rows = []
+    for i in ids:
+        with contextlib.suppress(RuntimeError):  # closed since the list was read
+            rows.append(f"{i} {run('xdotool', 'getwindowname', i).decode().strip()}")
+    return "\n".join(rows) or "no windows"
+
+
+@tool
+def focus_window(id: str) -> str:
+    """Bring a window to the front and give it the keyboard. id comes from windows."""
+    run("xdotool", "windowactivate", id)
+    return "ok"
+
+
+@tool
+def open_url(url: str) -> str:
+    """Open a URL in the browser that the user chose for agent screens, with a new empty profile
+    for this session. Use this for all web pages. The browser can block ads and trackers, which
+    can include a site's own analytics."""
+    browser = settings()["browser"]
+    profile = f"{PROFILES}/{number()}/browser"
+    if "firefox" in os.path.basename(browser):
+        if not os.path.exists(profile):
+            os.makedirs(profile)
+            with open(f"{profile}/user.js", "w") as f:  # no first-run pages
+                f.write('user_pref("browser.aboutwelcome.enabled", false);\n'
+                        'user_pref("browser.shell.checkDefaultBrowser", false);\n'
+                        'user_pref("datareporting.policy.dataSubmissionEnabled", false);\n'
+                        'user_pref("termsofuse.bypassNotification", true);\n')
+        return start(browser, "--profile", profile, "--width", str(WIDTH), "--height", str(HEIGHT - 30), "--new-window", url)
+    return start(browser, "--ozone-platform=x11", "--password-store=basic", "--no-first-run",
+                 "--no-default-browser-check", "--start-maximized", f"--user-data-dir={profile}", "--new-window", url)
+
+
+@tool
+def launch(command: str) -> str:
+    """Start a GUI program on this screen, such as "xterm" or "pnpm dev:desktop". It runs in
+    a bash login shell in your working directory. This does not wait for it to finish."""
+    return start("bash", "-lc", command)
+
+
+@tool
+def wait(seconds: float = 1.0) -> str:
+    """Wait up to 30 seconds. Use this while a page or app loads."""
+    time.sleep(min(seconds, 30))
+    return "ok"
+
+
+# ------------------------------------------------------------------ MCP over stdio
+
+out_lock = threading.Lock()
+
+
+def send(rid: object, **body: object) -> None:
+    with out_lock:
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, **body}), flush=True)
+
+
+def call(rid: object, params: dict) -> None:
+    """Runs one tool call. Errors go to the agent as an error result, not a protocol error."""
+    global session_id
+    session_id = (params.get("_meta") or {}).get("threadId") or session_id
+    try:
+        value = TOOLS[params["name"]][0](**(params.get("arguments") or {}))
+        content = ({"type": "image", "data": base64.b64encode(value.data).decode(), "mimeType": "image/png"}
+                   if isinstance(value, Image) else {"type": "text", "text": value})
+        send(rid, result={"content": [content]})
+    except Exception as e:
+        send(rid, result={"content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}], "isError": True})
+
+
+def mcp() -> None:
+    """Reads JSON-RPC requests from stdin, one per line. Tool calls run in their own
+    threads, so a long wait does not block a screenshot."""
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        rid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+        if rid is None or method is None:
+            continue  # a notification, or a reply to us
+        if method == "tools/call":
+            threading.Thread(target=call, args=(rid, params), daemon=True).start()
+        elif method == "initialize":
+            send(rid, result={"protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                              "capabilities": {"tools": {}}, "serverInfo": {"name": "desktop", "version": "1"},
+                              "instructions": INSTRUCTIONS})
+        elif method == "tools/list":
+            send(rid, result={"tools": [schema for _, schema in TOOLS.values()]})
+        elif method == "ping":
+            send(rid, result={})
+        else:
+            send(rid, error={"code": -32601, "message": f"no method {method}"})
+
+
+def main() -> None:
+    match sys.argv[1:]:
+        case ["daemon"]:
+            daemon()
+        case ["mcp"]:
+            mcp()
+        case ["list"]:
+            for n, label in Connection().request(op="list")["screens"].items():
+                print(n, display(int(n)), port(int(n)), label, sep="\t")
+        case ["view", n] if n.isdigit():
+            os.execvp("vncviewer", ["vncviewer", "-ViewOnly=1", "-PasswordFile", XVNC_PASSWORD,
+                                     f"localhost::{port(int(n))}"])
+        case ["hold"]:
+            n = (conn := Connection()).request(op="create", label="manual test")["n"]
+            input(f"Screen {n} is up, DISPLAY={display(n)}. Press Enter to destroy it. ")
+            conn.close()
+        case _:
+            print((__doc__ or "").split("\n\n")[4], file=sys.stderr)
+            sys.exit(2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except RuntimeError as e:
+        sys.exit(f"agent-screens: {e}")
